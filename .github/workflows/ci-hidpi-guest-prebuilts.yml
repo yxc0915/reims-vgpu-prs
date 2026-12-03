@@ -1,0 +1,34 @@
+name: Build HiDPI guest prebuilt sets
+
+on:
+  push:
+    branches: [steelbrain/ci-hidpi-kext-build]
+
+permissions:
+  contents: read
+
+jobs:
+  guest:
+    runs-on: xcode-27
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Build and verify guest sets
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          make -C guest test
+          make -C guest prebuilt
+          make -C guest prebuilt-arm64e
+          make -C guest prebuilt-check
+          tar -C guest -cf "$RUNNER_TEMP/hidpi-guest-prebuilts.tar" prebuilt prebuilt-arm64e
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: hidpi-guest-prebuilts
+          path: ${{ runner.temp }}/hidpi-guest-prebuilts.tar
+          if-no-files-found: error
+          retention-days: 7
