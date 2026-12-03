@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   guest:
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -17,13 +17,13 @@ jobs:
           persist-credentials: false
       - name: Build and verify guest sets
         env:
-          DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+          DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
         run: |
           set -euo pipefail
           xcodebuild -version
-          make -C guest test
-          make -C guest prebuilt
-          make -C guest prebuilt-arm64e
+          make -j 3 -C guest test
+          make -j 3 -C guest prebuilt
+          make -j 3 -C guest prebuilt-arm64e
           make -C guest prebuilt-check
           tar -C guest -cf "$RUNNER_TEMP/hidpi-guest-prebuilts.tar" prebuilt prebuilt-arm64e
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
