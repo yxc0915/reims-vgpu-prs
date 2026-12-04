@@ -1,36 +1,14 @@
-name: Publish Runtime Preview
+name: Windows runtime release cache A/B
 
 on:
   push:
-    branches: [master]
-    paths:
-      - "packaging/windows-runtime/**"
-  schedule:
-    - cron: "23 3 * * *"
-  workflow_dispatch:
-    inputs:
-      upstream_commit:
-        description: "Reims vGPU fork commit (empty = runtime branch HEAD)"
-        required: false
-        default: ""
-      publish:
-        description: "Publish the verified preview as a GitHub prerelease"
-        type: boolean
-        default: true
-      supersede:
-        description: "Replace older builds for an automatic maintenance-branch push"
-        type: boolean
-        default: false
-      rebuild:
-        description: "Plan a rebuild of an already published runtime using verified compatibility"
-        type: boolean
-        default: false
+    branches: [codex/runtime-publish-cache-ab]
 
 permissions:
   contents: read
 
 env:
-  UPSTREAM_URL: ${{ github.server_url }}/${{ github.repository }}.git
+  UPSTREAM_URL: https://github.com/reims-go/reims-vgpu.git
   UPSTREAM_BRANCH: intel-vm-suspend
 
 jobs:
@@ -42,8 +20,8 @@ jobs:
     steps:
       - id: r
         env:
-          WANT: ${{ inputs.upstream_commit }}
-          CURRENT_ONLY: ${{ inputs.supersede }}
+          WANT: 6a1f03f862b482f1956a0548e3d03354ee847ca1
+          CURRENT_ONLY: 'false'
         run: |
           set -euo pipefail
           git clone -q --filter=blob:none --no-checkout --single-branch --branch "$UPSTREAM_BRANCH" "$UPSTREAM_URL" up
@@ -59,44 +37,34 @@ jobs:
     needs: resolve
     if: needs.resolve.outputs.skip != 'true'
     concurrency:
-      group: build-runtime
-      cancel-in-progress: ${{ github.event_name == 'push' || inputs.supersede }}
+      group: runtime-release-cache-ab
+      cancel-in-progress: false
     runs-on: windows-latest
     timeout-minutes: 150
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
       # Select the version inside the build lock, including queued runs.
-      - name: Plan Alpha release
+      - name: Set benchmark runtime identity
         id: plan
         shell: pwsh
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUNTIME_COMMIT: ${{ needs.resolve.outputs.commit }}
-          REBUILD: ${{ github.event_name == 'push' || inputs.rebuild }}
-          PACKAGING_PUSH: ${{ github.event_name == 'push' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $work = Join-Path $env:RUNNER_TEMP 'reims-vgpu'
           git config --global core.autocrlf false
           git clone -q --filter=blob:none --no-checkout --single-branch --branch $env:UPSTREAM_BRANCH $env:UPSTREAM_URL $work
           if ($LASTEXITCODE) { throw 'runtime clone failed' }
-          $plan = & ./packaging/windows-runtime/scripts/plan-runtime-release.ps1 `
-            -RuntimeRepo $work -RuntimeCommit $env:RUNTIME_COMMIT `
-            -PackagingRepo $env:GITHUB_WORKSPACE -PackagingCommit $env:GITHUB_SHA `
-            -Repository $env:GITHUB_REPOSITORY -Rebuild:($env:REBUILD -eq 'true') `
-            -PackagingPush:($env:PACKAGING_PUSH -eq 'true')
-          "skip=$($plan.Skip.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
-          if ($plan.Skip) { return }
+          $id = $env:RUNTIME_COMMIT.Substring(0, 7)
+          "skip=false" >> $env:GITHUB_OUTPUT
           "UPSTREAM_DIR=$work" >> $env:GITHUB_ENV
-          "RELEASE_ID=$($plan.ReleaseId)" >> $env:GITHUB_ENV
-          "SUSPEND_COMPAT_ID=$($plan.SuspendCompatID)" >> $env:GITHUB_ENV
-          "SUSPEND_VERIFICATION=$($plan.Evidence)" >> $env:GITHUB_ENV
-          "SUSPEND_PREDECESSOR=$($plan.Predecessor)" >> $env:GITHUB_ENV
+          "RELEASE_ID=$id" >> $env:GITHUB_ENV
+          "SUSPEND_COMPAT_ID=$id" >> $env:GITHUB_ENV
 
       - name: Setup MSYS2 CLANG64
         if: steps.plan.outputs.skip != 'true'
@@ -290,52 +258,3 @@ jobs:
             ${{ runner.temp }}/releases/SHA256SUMS.txt
           compression-level: 0
           retention-days: 14
-
-      - name: Publish alpha prerelease (never stable)
-        if: steps.plan.outputs.skip != 'true' && (github.event_name == 'push' || github.event_name == 'schedule' || inputs.publish)
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CURRENT_ONLY: ${{ github.event_name == 'push' || inputs.supersede }}
-          MERGED: ${{ steps.patches.outputs.merged }}
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if ($env:CURRENT_ONLY -eq 'true') {
-            $ref = "refs/heads/$env:UPSTREAM_BRANCH"
-            $remote = git ls-remote $env:UPSTREAM_URL $ref
-            if ($LASTEXITCODE -ne 0) { throw "Could not query the runtime maintenance ref $ref" }
-            if (!$remote) {
-              Write-Warning "Skipping Alpha publication because $ref no longer exists. The verified archives are available in the workflow artifact."
-              return
-            }
-            if (($remote -split '\s+')[0] -ne '${{ needs.resolve.outputs.commit }}') {
-              Write-Host 'Skipping Alpha publication for a superseded runtime commit.'
-              return
-            }
-          }
-          $c = $env:RELEASE_ID
-          $short = $env:SHORT_COMMIT
-          $sourceRepo = $env:UPSTREAM_URL -replace '\.git$', ''
-          $dir = Join-Path $env:RUNNER_TEMP 'releases'
-          $assets = @("reims-runtime-win-x64-$c.tar.zst", "reims-runtime-src-$c.tar.zst", "reims-runtime-msys2-src-$c.tar.zst", "reims-runtime-symbols-$c.tar.zst", 'SHA256SUMS.txt') |
-            ForEach-Object { Join-Path $dir $_ }
-          $applied = if ($env:APPLIED_PATCHES) { ($env:APPLIED_PATCHES -split ',' | ForEach-Object { "- ``$_``" }) -join "`n" } else { '- (none)' }
-          $merged = if ($env:MERGED) { "`n`nAlready upstream, skipped (retire from patches/): $env:MERGED" } else { '' }
-          $compatibility = if ($env:SUSPEND_PREDECESSOR) { "`nVerified against $env:SUSPEND_PREDECESSOR. $env:SUSPEND_VERIFICATION" } else { '' }
-          $notes = @"
-          **Alpha** runtime (``$c``), built from [the Reims vGPU fork@$short]($sourceRepo/commit/${{ needs.resolve.outputs.commit }}).
-
-          Preview for Windows x64. Stable promotion requires a real-host smoke test with ``packaging/windows-runtime/scripts/smoke-runtime.ps1`` and human approval.
-
-          Local patches applied (sources and patches are in the attached source packages):
-          $applied$merged
-
-          The optional ``reims-runtime-symbols-$c.tar.zst`` contains matching debug files for crash analysis.
-
-          Packaging commit: ``$env:GITHUB_SHA``
-          Suspend compatibility ID: ``$env:SUSPEND_COMPAT_ID``$compatibility
-
-          Build: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID
-          "@
-          gh release create "runtime-$c" @assets --repo $env:GITHUB_REPOSITORY --target '${{ needs.resolve.outputs.commit }}' --prerelease --latest=false --title "Portable Runtime runtime-$c (alpha)" --notes $notes
-          if ($LASTEXITCODE) { throw "gh release create failed ($LASTEXITCODE)" }
