@@ -1,1 +1,2 @@
 patches/*.patch -text
+patches/stambha-qemu/*.patch -text whitespace=-blank-at-eol,-blank-at-eof

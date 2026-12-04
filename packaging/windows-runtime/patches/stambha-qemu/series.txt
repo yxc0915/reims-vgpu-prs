@@ -1,0 +1,3 @@
+0001-qemu-win32-compatibility.patch
+0002-qemu-stambha-hosted-graphics.patch
+0003-qemu-win32-nvme-inline-io.patch

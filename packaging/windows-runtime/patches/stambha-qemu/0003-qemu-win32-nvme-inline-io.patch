@@ -1,0 +1,497 @@
+From fa0519c7b77668dd17b7ba710a3d3ecd802aa669 Mon Sep 17 00:00:00 2001
+From: Reims-Go Builder <builder@reims-go.local>
+Date: Thu, 3 Dec 2026 17:34:13 +0800
+Subject: [PATCH 3/3] block/win32, nvme: complete cached Win32 file I/O inline
+ on I/O SQ doorbell
+
+---
+ block/block-backend.c             |  63 ++++++++++++++
+ block/file-win32.c                |  90 ++++++++++++++++++++
+ hw/nvme/ctrl.c                    |  58 ++++++++++++-
+ hw/nvme/nvme.h                    |   1 +
+ include/system/block-backend-io.h |   6 ++
+ include/system/dma.h              |   6 ++
+ system/dma-helpers.c              | 135 ++++++++++++++++++++++++++++++
+ 7 files changed, 358 insertions(+), 1 deletion(-)
+
+diff --git a/block/block-backend.c b/block/block-backend.c
+index 656c0aed..b8b616f9 100644
+--- a/block/block-backend.c
++++ b/block/block-backend.c
+@@ -1654,6 +1654,69 @@ static void coroutine_fn blk_aio_write_entry(void *opaque)
+     blk_aio_complete(acb);
+ }
+ 
++/*
++ * Like blk_aio_prwv(), but when called outside a coroutine and the underlying
++ * request completes synchronously without yielding, deliver the completion
++ * immediately and return NULL instead of scheduling a deferred BH.
++ */
++static BlockAIOCB *blk_aio_prwv_syncok(BlockBackend *blk, int64_t offset,
++                                       int64_t bytes, void *iobuf,
++                                       CoroutineEntry co_entry,
++                                       BdrvRequestFlags flags,
++                                       BlockCompletionFunc *cb,
++                                       void *opaque)
++{
++    BlkAioEmAIOCB *acb;
++    Coroutine *co;
++
++    blk_inc_in_flight(blk);
++    acb = blk_aio_get(&blk_aio_em_aiocb_info, blk, cb, opaque);
++    acb->rwco = (BlkRwCo) {
++        .blk    = blk,
++        .offset = offset,
++        .iobuf  = iobuf,
++        .flags  = flags,
++        .ret    = NOT_DONE,
++    };
++    acb->bytes = bytes;
++    acb->has_returned = false;
++
++    co = qemu_coroutine_create(co_entry, acb);
++    aio_co_enter(qemu_get_current_aio_context(), co);
++
++    acb->has_returned = true;
++    if (acb->rwco.ret != NOT_DONE) {
++        if (!qemu_in_coroutine()) {
++            blk_aio_complete(acb);
++            return NULL;
++        }
++        replay_bh_schedule_oneshot_event(qemu_get_current_aio_context(),
++                                         blk_aio_complete_bh, acb);
++    }
++
++    return &acb->common;
++}
++
++BlockAIOCB *blk_aio_preadv_syncok(BlockBackend *blk, int64_t offset,
++                                  QEMUIOVector *qiov,
++                                  BdrvRequestFlags flags,
++                                  BlockCompletionFunc *cb, void *opaque)
++{
++    assert((uint64_t)qiov->size <= INT64_MAX);
++    return blk_aio_prwv_syncok(blk, offset, qiov->size, qiov,
++                               blk_aio_read_entry, flags, cb, opaque);
++}
++
++BlockAIOCB *blk_aio_pwritev_syncok(BlockBackend *blk, int64_t offset,
++                                   QEMUIOVector *qiov,
++                                   BdrvRequestFlags flags,
++                                   BlockCompletionFunc *cb, void *opaque)
++{
++    assert((uint64_t)qiov->size <= INT64_MAX);
++    return blk_aio_prwv_syncok(blk, offset, qiov->size, qiov,
++                               blk_aio_write_entry, flags, cb, opaque);
++}
++
+ BlockAIOCB *blk_aio_pwrite_zeroes(BlockBackend *blk, int64_t offset,
+                                   int64_t bytes, BdrvRequestFlags flags,
+                                   BlockCompletionFunc *cb, void *opaque)
+diff --git a/block/file-win32.c b/block/file-win32.c
+index b63ce1c1..308dfc6f 100644
+--- a/block/file-win32.c
++++ b/block/file-win32.c
+@@ -33,6 +33,7 @@
+ #include "trace.h"
+ #include "block/thread-pool.h"
+ #include "qemu/iov.h"
++#include "qemu/coroutine.h"
+ #include "qobject/qdict.h"
+ #include "qobject/qstring.h"
+ #include <windows.h>
+@@ -436,6 +437,93 @@ static BlockAIOCB *raw_aio_pwritev(BlockDriverState *bs,
+     }
+ }
+ 
++/*
++ * Synchronous cached Windows file I/O fast path.
++ * Non-overlapped ReadFile/WriteFile on cached FTYPE_FILE handles hits
++ * NTFS FastIoRead/FastIoWrite directly on the caller thread; raw devices,
++ * aio=native, BDRV_O_NOCACHE, and all flush/discard requests still take
++ * the thread pool.
++ */
++static int coroutine_fn GRAPH_RDLOCK
++raw_co_prw(BlockDriverState *bs, int64_t offset, int64_t bytes,
++           QEMUIOVector *qiov, bool is_write)
++{
++    BDRVRawState *s = bs->opaque;
++    int64_t cur_offset = offset;
++    size_t total_done = 0;
++    int i;
++
++    if (s->aio != NULL || s->type != FTYPE_FILE ||
++        (bs->open_flags & BDRV_O_NOCACHE)) {
++        RawWin32AIOData *acb = g_new(RawWin32AIOData, 1);
++        acb->bs = bs;
++        acb->hfile = s->hfile;
++        acb->aio_type = is_write ? QEMU_AIO_WRITE : QEMU_AIO_READ;
++        acb->aio_iov = qiov->iov;
++        acb->aio_niov = qiov->niov;
++        acb->aio_nbytes = bytes;
++        acb->aio_offset = offset;
++        return thread_pool_submit_co(aio_worker, acb);
++    }
++
++    for (i = 0; i < qiov->niov; i++) {
++        size_t rem = qiov->iov[i].iov_len;
++        uint8_t *base = qiov->iov[i].iov_base;
++
++        while (rem > 0) {
++            DWORD chunk = (DWORD)MIN(rem, (size_t)0x7ffff000U);
++            OVERLAPPED ov;
++            DWORD done = 0;
++            BOOL ok;
++
++            memset(&ov, 0, sizeof(ov));
++            ov.Offset = (DWORD)cur_offset;
++            ov.OffsetHigh = (DWORD)((uint64_t)cur_offset >> 32);
++            if (is_write) {
++                ok = WriteFile(s->hfile, base, chunk, &done, &ov);
++            } else {
++                ok = ReadFile(s->hfile, base, chunk, &done, &ov);
++            }
++            if (!ok) {
++                DWORD err = GetLastError();
++                if (!is_write && err == ERROR_HANDLE_EOF) {
++                    qemu_iovec_memset(qiov, total_done, 0, bytes - total_done);
++                    return 0;
++                }
++                return -EIO;
++            }
++            if (done < chunk) {
++                if (!is_write) {
++                    qemu_iovec_memset(qiov, total_done + done, 0,
++                                      bytes - (total_done + done));
++                    return 0;
++                }
++                return -EINVAL;
++            }
++            cur_offset += done;
++            total_done += done;
++            base += done;
++            rem -= done;
++        }
++    }
++
++    return 0;
++}
++
++static int coroutine_fn GRAPH_RDLOCK
++raw_co_preadv(BlockDriverState *bs, int64_t offset, int64_t bytes,
++              QEMUIOVector *qiov, BdrvRequestFlags flags)
++{
++    return raw_co_prw(bs, offset, bytes, qiov, false);
++}
++
++static int coroutine_fn GRAPH_RDLOCK
++raw_co_pwritev(BlockDriverState *bs, int64_t offset, int64_t bytes,
++               QEMUIOVector *qiov, BdrvRequestFlags flags)
++{
++    return raw_co_prw(bs, offset, bytes, qiov, true);
++}
++
+ static BlockAIOCB *raw_aio_flush(BlockDriverState *bs,
+                          BlockCompletionFunc *cb, void *opaque)
+ {
+@@ -727,6 +815,8 @@ BlockDriver bdrv_file = {
+     .bdrv_aio_preadv    = raw_aio_preadv,
+     .bdrv_aio_pwritev   = raw_aio_pwritev,
+     .bdrv_aio_flush     = raw_aio_flush,
++    .bdrv_co_preadv     = raw_co_preadv,
++    .bdrv_co_pwritev    = raw_co_pwritev,
+ 
+     .bdrv_co_truncate   = raw_co_truncate,
+     .bdrv_co_getlength  = raw_co_getlength,
+diff --git a/hw/nvme/ctrl.c b/hw/nvme/ctrl.c
+index 10e5d976..48d23118 100644
+--- a/hw/nvme/ctrl.c
++++ b/hw/nvme/ctrl.c
+@@ -216,6 +216,7 @@
+ #include "migration/vmstate.h"
+ 
+ #include "nvme.h"
++#include "qemu/coroutine.h"
+ #include "dif.h"
+ #include "trace.h"
+ 
+@@ -1479,6 +1480,21 @@ static inline void nvme_blk_read(BlockBackend *blk, int64_t offset,
+ {
+     assert(req->sg.flags & NVME_SG_ALLOC);
+ 
++    if (!qemu_in_coroutine() && !req->ns->lbaf.ms) {
++        BlockAIOCB *aiocb;
++        if (req->sg.flags & NVME_SG_DMA) {
++            aiocb = dma_blk_read_syncok(blk, &req->sg.qsg, offset, align,
++                                        cb, req);
++        } else {
++            aiocb = blk_aio_preadv_syncok(blk, offset, &req->sg.iov, 0,
++                                          cb, req);
++        }
++        if (aiocb) {
++            req->aiocb = aiocb;
++        }
++        return;
++    }
++
+     if (req->sg.flags & NVME_SG_DMA) {
+         req->aiocb = dma_blk_read(blk, &req->sg.qsg, offset, align, cb, req);
+     } else {
+@@ -1492,6 +1508,21 @@ static inline void nvme_blk_write(BlockBackend *blk, int64_t offset,
+ {
+     assert(req->sg.flags & NVME_SG_ALLOC);
+ 
++    if (!qemu_in_coroutine() && !req->ns->lbaf.ms) {
++        BlockAIOCB *aiocb;
++        if (req->sg.flags & NVME_SG_DMA) {
++            aiocb = dma_blk_write_syncok(blk, &req->sg.qsg, offset, align,
++                                         cb, req);
++        } else {
++            aiocb = blk_aio_pwritev_syncok(blk, offset, &req->sg.iov, 0,
++                                           cb, req);
++        }
++        if (aiocb) {
++            req->aiocb = aiocb;
++        }
++        return;
++    }
++
+     if (req->sg.flags & NVME_SG_DMA) {
+         req->aiocb = dma_blk_write(blk, &req->sg.qsg, offset, align, cb, req);
+     } else {
+@@ -1598,6 +1629,19 @@ static void nvme_enqueue_req_completion(NvmeCQueue *cq, NvmeRequest *req)
+     QTAILQ_REMOVE(&req->sq->out_req_list, req, entry);
+     QTAILQ_INSERT_TAIL(&cq->req_list, req, entry);
+ 
++    if (req->sq->inline_processing) {
++        /* Batch CQEs into the single post_cqes() flush at end of nvme_process_db(). */
++        return;
++    }
++    if (!DEVICE(cq->ctrl)->mem_reentrancy_guard.engaged_in_io &&
++        !qemu_in_coroutine()) {
++        /* Mirror aio_bh_call() guarded reentrancy state for async main-loop completions. */
++        DEVICE(cq->ctrl)->mem_reentrancy_guard.engaged_in_io = true;
++        nvme_post_cqes(cq);
++        DEVICE(cq->ctrl)->mem_reentrancy_guard.engaged_in_io = false;
++        return;
++    }
++
+     qemu_bh_schedule(cq->bh);
+ }
+ 
+@@ -8690,7 +8734,19 @@ static void nvme_process_db(NvmeCtrl *n, hwaddr addr, int val)
+             stl_le_pci_dma(pci, sq->db_addr, sq->tail, MEMTXATTRS_UNSPECIFIED);
+         }
+ 
+-        qemu_bh_schedule(sq->bh);
++        if (qid != 0 && !n->dbbuf_enabled && !sq->inline_processing &&
++            !qemu_in_coroutine()) {
++            NvmeCQueue *cq = n->cq[sq->cqid];
++            assert(DEVICE(n)->mem_reentrancy_guard.engaged_in_io);
++            sq->inline_processing = true;
++            nvme_process_sq(sq);
++            sq->inline_processing = false;
++            if (cq && !QTAILQ_EMPTY(&cq->req_list)) {
++                nvme_post_cqes(cq);
++            }
++        } else {
++            qemu_bh_schedule(sq->bh);
++        }
+     }
+ }
+ 
+diff --git a/hw/nvme/nvme.h b/hw/nvme/nvme.h
+index a4b2c01a..78eca196 100644
+--- a/hw/nvme/nvme.h
++++ b/hw/nvme/nvme.h
+@@ -523,6 +523,7 @@ typedef struct NvmeSQueue {
+     QEMUBH      *bh;
+     EventNotifier notifier;
+     bool        ioeventfd_enabled;
++    bool        inline_processing;
+     NvmeRequest *io_req;
+     QTAILQ_HEAD(, NvmeRequest) req_list;
+     QTAILQ_HEAD(, NvmeRequest) out_req_list;
+diff --git a/include/system/block-backend-io.h b/include/system/block-backend-io.h
+index 78d410b8..b6b577a3 100644
+--- a/include/system/block-backend-io.h
++++ b/include/system/block-backend-io.h
+@@ -51,6 +51,12 @@ BlockAIOCB *blk_aio_preadv(BlockBackend *blk, int64_t offset,
+ BlockAIOCB *blk_aio_pwritev(BlockBackend *blk, int64_t offset,
+                             QEMUIOVector *qiov, BdrvRequestFlags flags,
+                             BlockCompletionFunc *cb, void *opaque);
++BlockAIOCB *blk_aio_preadv_syncok(BlockBackend *blk, int64_t offset,
++                                  QEMUIOVector *qiov, BdrvRequestFlags flags,
++                                  BlockCompletionFunc *cb, void *opaque);
++BlockAIOCB *blk_aio_pwritev_syncok(BlockBackend *blk, int64_t offset,
++                                   QEMUIOVector *qiov, BdrvRequestFlags flags,
++                                   BlockCompletionFunc *cb, void *opaque);
+ BlockAIOCB *blk_aio_flush(BlockBackend *blk,
+                           BlockCompletionFunc *cb, void *opaque);
+ BlockAIOCB *blk_aio_zone_report(BlockBackend *blk, int64_t offset,
+diff --git a/include/system/dma.h b/include/system/dma.h
+index 82e7ad54..cc3790ee 100644
+--- a/include/system/dma.h
++++ b/include/system/dma.h
+@@ -299,6 +299,12 @@ BlockAIOCB *dma_blk_read(BlockBackend *blk,
+ BlockAIOCB *dma_blk_write(BlockBackend *blk,
+                           QEMUSGList *sg, uint64_t offset, uint32_t align,
+                           BlockCompletionFunc *cb, void *opaque);
++BlockAIOCB *dma_blk_read_syncok(BlockBackend *blk,
++                                QEMUSGList *sg, uint64_t offset, uint32_t align,
++                                BlockCompletionFunc *cb, void *opaque);
++BlockAIOCB *dma_blk_write_syncok(BlockBackend *blk,
++                                 QEMUSGList *sg, uint64_t offset, uint32_t align,
++                                 BlockCompletionFunc *cb, void *opaque);
+ MemTxResult dma_buf_read(void *ptr, dma_addr_t len, dma_addr_t *residual,
+                          QEMUSGList *sg, MemTxAttrs attrs);
+ MemTxResult dma_buf_write(void *ptr, dma_addr_t len, dma_addr_t *residual,
+diff --git a/system/dma-helpers.c b/system/dma-helpers.c
+index 0d592f64..830d7407 100644
+--- a/system/dma-helpers.c
++++ b/system/dma-helpers.c
+@@ -274,6 +274,141 @@ BlockAIOCB *dma_blk_write(BlockBackend *blk,
+                       DMA_DIRECTION_TO_DEVICE);
+ }
+ 
++static void dma_blk_cb_syncok(void *opaque, int ret)
++{
++    DMAAIOCB *dbs = (DMAAIOCB *)opaque;
++    AioContext *ctx = dbs->ctx;
++    dma_addr_t cur_addr, cur_len;
++    void *mem;
++    BlockAIOCB *child_acb;
++
++    trace_dma_blk_cb(dbs, ret);
++
++    assert(ctx == qemu_get_current_aio_context());
++
++    dbs->acb = NULL;
++    dbs->offset += dbs->iov.size;
++
++    if (dbs->sg_cur_index == dbs->sg->nsg || ret < 0) {
++        dma_complete(dbs, ret);
++        return;
++    }
++    dma_blk_unmap(dbs);
++
++    while (dbs->sg_cur_index < dbs->sg->nsg) {
++        cur_addr = dbs->sg->sg[dbs->sg_cur_index].base + dbs->sg_cur_byte;
++        cur_len = dbs->sg->sg[dbs->sg_cur_index].len - dbs->sg_cur_byte;
++        mem = dma_memory_map(dbs->sg->as, cur_addr, &cur_len, dbs->dir,
++                             MEMTXATTRS_UNSPECIFIED);
++        if (mem && icount_enabled() && dbs->dir == DMA_DIRECTION_FROM_DEVICE) {
++            int i;
++            for (i = 0; i < dbs->iov.niov; ++i) {
++                if (ranges_overlap((intptr_t)dbs->iov.iov[i].iov_base,
++                                   dbs->iov.iov[i].iov_len, (intptr_t)mem,
++                                   cur_len)) {
++                    dma_memory_unmap(dbs->sg->as, mem, cur_len,
++                                     dbs->dir, cur_len);
++                    mem = NULL;
++                    break;
++                }
++            }
++        }
++        if (!mem) {
++            break;
++        }
++        qemu_iovec_add(&dbs->iov, mem, cur_len);
++        dbs->sg_cur_byte += cur_len;
++        if (dbs->sg_cur_byte == dbs->sg->sg[dbs->sg_cur_index].len) {
++            dbs->sg_cur_byte = 0;
++            ++dbs->sg_cur_index;
++        }
++    }
++
++    if (dbs->iov.size == 0) {
++        trace_dma_map_wait(dbs);
++        dbs->bh = aio_bh_new(ctx, reschedule_dma, dbs);
++        address_space_register_map_client(dbs->sg->as, dbs->bh);
++        return;
++    }
++
++    if (!QEMU_IS_ALIGNED(dbs->iov.size, dbs->align)) {
++        qemu_iovec_discard_back(&dbs->iov,
++                                QEMU_ALIGN_DOWN(dbs->iov.size, dbs->align));
++    }
++
++    child_acb = dbs->io_func(dbs->offset, &dbs->iov,
++                             dma_blk_cb_syncok, dbs, dbs->io_func_opaque);
++    if (child_acb) {
++        dbs->acb = child_acb;
++    }
++}
++
++static BlockAIOCB *dma_blk_io_syncok(
++    QEMUSGList *sg, uint64_t offset, uint32_t align,
++    DMAIOFunc *io_func, void *io_func_opaque,
++    BlockCompletionFunc *cb,
++    void *opaque, DMADirection dir)
++{
++    DMAAIOCB *dbs = qemu_aio_get(&dma_aiocb_info, NULL, cb, opaque);
++
++    trace_dma_blk_io(dbs, io_func_opaque, offset, (dir == DMA_DIRECTION_TO_DEVICE));
++
++    dbs->acb = NULL;
++    dbs->sg = sg;
++    dbs->ctx = qemu_get_current_aio_context();
++    dbs->offset = offset;
++    dbs->align = align;
++    dbs->sg_cur_index = 0;
++    dbs->sg_cur_byte = 0;
++    dbs->dir = dir;
++    dbs->io_func = io_func;
++    dbs->io_func_opaque = io_func_opaque;
++    dbs->bh = NULL;
++    qemu_iovec_init(&dbs->iov, sg->nsg);
++    qemu_aio_ref(dbs);
++    dma_blk_cb_syncok(dbs, 0);
++    if (!dbs->acb && !dbs->bh) {
++        qemu_aio_unref(dbs);
++        return NULL;
++    }
++    qemu_aio_unref(dbs);
++    return &dbs->common;
++}
++
++static BlockAIOCB *dma_blk_read_syncok_io_func(int64_t offset, QEMUIOVector *iov,
++                                              BlockCompletionFunc *cb,
++                                              void *cb_opaque, void *opaque)
++{
++    BlockBackend *blk = opaque;
++    return blk_aio_preadv_syncok(blk, offset, iov, 0, cb, cb_opaque);
++}
++
++BlockAIOCB *dma_blk_read_syncok(BlockBackend *blk,
++                                QEMUSGList *sg, uint64_t offset, uint32_t align,
++                                void (*cb)(void *opaque, int ret), void *opaque)
++{
++    return dma_blk_io_syncok(sg, offset, align,
++                             dma_blk_read_syncok_io_func, blk, cb, opaque,
++                             DMA_DIRECTION_FROM_DEVICE);
++}
++
++static BlockAIOCB *dma_blk_write_syncok_io_func(int64_t offset, QEMUIOVector *iov,
++                                               BlockCompletionFunc *cb,
++                                               void *cb_opaque, void *opaque)
++{
++    BlockBackend *blk = opaque;
++    return blk_aio_pwritev_syncok(blk, offset, iov, 0, cb, cb_opaque);
++}
++
++BlockAIOCB *dma_blk_write_syncok(BlockBackend *blk,
++                                 QEMUSGList *sg, uint64_t offset, uint32_t align,
++                                 void (*cb)(void *opaque, int ret), void *opaque)
++{
++    return dma_blk_io_syncok(sg, offset, align,
++                             dma_blk_write_syncok_io_func, blk, cb, opaque,
++                             DMA_DIRECTION_TO_DEVICE);
++}
++
+ 
+ static MemTxResult dma_buf_rw(void *buf, dma_addr_t len, dma_addr_t *residual,
+                               QEMUSGList *sg, DMADirection dir,
+-- 
+2.55.0.windows.5
+

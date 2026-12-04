@@ -1,0 +1,261 @@
+From 7f323d0c8ed194ba81fcd3d33bfa2d3624d47e34 Mon Sep 17 00:00:00 2001
+From: Reims-Go Builder <builder@reims-go.local>
+Date: Thu, 3 Dec 2026 17:30:03 +0800
+Subject: [PATCH 1/3] patches/series.txt: apply 4 pinned vendor/qemu patches
+
+---
+ target/i386/whpx/whpx-all.c | 117 +++++++++++++++++++++++++++++++++---
+ util/coroutine-windows.c    |  32 +++++++++-
+ 2 files changed, 137 insertions(+), 12 deletions(-)
+
+diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
+index 5aa46bc3..f093b59c 100644
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -58,6 +58,7 @@
+ 
+ static bool is_modern_os = true;
+ static bool whpx_msr_exits_available = true;
++static bool whpx_forward_startup_ipis;
+ 
+ static const WHV_REGISTER_NAME whpx_register_names[] = {
+ 
+@@ -530,7 +531,8 @@ void whpx_set_registers(CPUState *cpu, WHPXStateLevel level)
+     assert(cpu_is_stopped(cpu) || qemu_cpu_is_self(cpu));
+ 
+     /* Assumes that cpu_synchronize_all_post_reset() runs cpu 0 first. */
+-    if (level == WHPX_LEVEL_RESET_STATE && cpu->cpu_index == 0) {
++    if (level == WHPX_LEVEL_RESET_STATE && cpu->cpu_index == 0 &&
++        whp_dispatch.WHvResetPartition) {
+         hr = whp_dispatch.WHvResetPartition(whpx->partition);
+         if (FAILED(hr)) {
+             error_report("WHPX: Failed to reset partition, hr=%08lx", hr);
+@@ -1680,6 +1682,7 @@ HRESULT whpx_set_exception_exit_bitmap(UINT64 exceptions)
+     memset(&prop, 0, sizeof(WHV_PARTITION_PROPERTY));
+     prop.ExtendedVmExits.X64MsrExit = 1;
+     prop.ExtendedVmExits.X64CpuidExit = 1;
++    prop.ExtendedVmExits.X64ApicInitSipiExitTrap = whpx_forward_startup_ipis;
+ 
+     if (exceptions != 0 || whpx_get_default_exceptions() != 0) {
+         prop.ExtendedVmExits.ExceptionExit = 1;
+@@ -2388,6 +2391,53 @@ static void whpx_inject_exceptions(CPUState* cpu)
+     }
+ }
+ 
++/* On Win10, a guest INIT/SIPI may leave a previously halted AP parked.
++ * Route just these boot-time interrupts through the WHP injection API. */
++static HRESULT whpx_forward_startup_ipi(CPUState *cpu, uint64_t icr)
++{
++    unsigned int shorthand = (icr >> APIC_ICR_DEST_SHORT_SHIFT) & 3;
++    WHV_INTERRUPT_CONTROL ipi = {
++        .Type = (icr & APIC_ICR_DELIV_MOD) >> APIC_ICR_DELIV_MOD_SHIFT,
++        .DestinationMode = !!(icr & APIC_ICR_DEST_MOD),
++        .TriggerMode = !!(icr & APIC_ICR_TRIGGER_MOD),
++        .Vector = icr & 0xff,
++    };
++    HRESULT hr;
++
++    /* INIT level deassert synchronizes arbitration IDs, without a reset. */
++    if (ipi.Type == WHvX64InterruptTypeInit && ipi.TriggerMode &&
++        !(icr & APIC_ICR_LEVEL)) {
++        return S_OK;
++    }
++    if (!shorthand) {
++        WHV_REGISTER_VALUE base = {};
++        WHV_REGISTER_NAME name = WHvX64RegisterApicBase;
++        hr = whp_dispatch.WHvGetVirtualProcessorRegisters(
++            whpx_global.partition, cpu->cpu_index, &name, 1, &base);
++        if (FAILED(hr)) {
++            return hr;
++        }
++        ipi.Destination = (base.Reg64 & MSR_IA32_APICBASE_EXTD)
++                          ? (icr >> 32) : (icr >> 56);
++        return whp_dispatch.WHvRequestInterrupt(whpx_global.partition,
++                                                &ipi, sizeof(ipi));
++    }
++    ipi.DestinationMode = WHvX64InterruptDestinationModePhysical;
++    for (uint32_t i = 0; i <= max_vcpu_index; i++) {
++        if ((shorthand == 1 && i != cpu->cpu_index) ||
++            (shorthand == 3 && i == cpu->cpu_index)) {
++            continue;
++        }
++        ipi.Destination = i;
++        hr = whp_dispatch.WHvRequestInterrupt(whpx_global.partition,
++                                              &ipi, sizeof(ipi));
++        if (FAILED(hr)) {
++            return hr;
++        }
++    }
++    return S_OK;
++}
++
+ int whpx_vcpu_run(CPUState *cpu)
+ {
+     HRESULT hr;
+@@ -2519,6 +2569,14 @@ int whpx_vcpu_run(CPUState *cpu)
+             ret = 0;
+             break;
+ 
++        case WHvRunVpExitReasonX64ApicInitSipiTrap:
++            hr = whpx_forward_startup_ipi(cpu, vcpu->exit_ctx.ApicInitSipi.ApicIcr);
++            ret = 0;
++            if (FAILED(hr)) {
++                error_report("WHPX: failed to forward startup IPI, hr=%08lx", hr);
++                ret = -1;
++            }
++            break;
+         case WHvRunVpExitReasonX64ApicEoi:
+             assert(whpx_irqchip_in_kernel());
+             ioapic_eoi_broadcast(vcpu->exit_ctx.ApicEoi.InterruptVector);
+@@ -3211,22 +3269,56 @@ static bool whpx_tsc_deadline_refused(void)
+ {
+     WHV_REGISTER_NAME name = WHvX64RegisterTscDeadline;
+     WHV_REGISTER_VALUE value = {};
++    WHV_PARTITION_HANDLE probe = NULL;
++    WHV_PARTITION_PROPERTY prop = {};
+     HRESULT hr;
++    bool refused = false;
+ 
+-    hr = whp_dispatch.WHvCreateVirtualProcessor(whpx_global.partition, 0, 0);
++    /*
++     * Probe on a throwaway partition: on Windows 10 (e.g. 19045), deleting
++     * vCPU 0 on the real partition causes a subsequent WHvCreateVirtualProcessor
++     * for vCPU 0 in whpx_init_vcpu() to fail with E_INVALIDARG (0x80070057).
++     */
++    hr = whp_dispatch.WHvCreatePartition(&probe);
+     if (FAILED(hr)) {
+         return false;
+     }
+-    hr = whp_dispatch.WHvSetVirtualProcessorRegisters(whpx_global.partition,
+-                                                      0, &name, 1, &value);
+-    whp_dispatch.WHvDeleteVirtualProcessor(whpx_global.partition, 0);
++    prop.ProcessorCount = 1;
++    hr = whp_dispatch.WHvSetPartitionProperty(
++        probe, WHvPartitionPropertyCodeProcessorCount, &prop, sizeof(prop));
++    if (FAILED(hr)) {
++        goto out;
++    }
++    if (whpx_irqchip_in_kernel()) {
++        WHV_X64_LOCAL_APIC_EMULATION_MODE mode =
++            WHvX64LocalApicEmulationModeX2Apic;
++        hr = whp_dispatch.WHvSetPartitionProperty(
++            probe, WHvPartitionPropertyCodeLocalApicEmulationMode,
++            &mode, sizeof(mode));
++        if (FAILED(hr)) {
++            goto out;
++        }
++    }
++    hr = whp_dispatch.WHvSetupPartition(probe);
++    if (FAILED(hr)) {
++        goto out;
++    }
++    hr = whp_dispatch.WHvCreateVirtualProcessor(probe, 0, 0);
++    if (FAILED(hr)) {
++        goto out;
++    }
++    hr = whp_dispatch.WHvSetVirtualProcessorRegisters(probe, 0, &name, 1, &value);
++    whp_dispatch.WHvDeleteVirtualProcessor(probe, 0);
+     if (FAILED(hr)) {
+         warn_report("WHPX: Hyper-V refuses the TSC deadline timer's register,"
+                     " hr=%08lx: the guest is offered no TSC deadline timer",
+                     hr);
+-        return true;
++        refused = true;
+     }
+-    return false;
++
++out:
++    whp_dispatch.WHvDeletePartition(probe);
++    return refused;
+ }
+ 
+ int whpx_accel_init(AccelState *as, MachineState *ms)
+@@ -3442,9 +3534,8 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
+             &prop,
+             sizeof(WHV_PARTITION_PROPERTY));
+             if (FAILED(hr)) {
+-                error_report("WHPX: Failed to enable nested virtualization, hr=%08lx", hr);
+-                ret = -EINVAL;
+-                goto error;
++                warn_report("WHPX: Failed to enable nested virtualization, hr=%08lx; continuing without nested virt", hr);
++                processor_features.Bank1.NestedVirtSupport = 0;
+         }
+     }
+ 
+@@ -3584,6 +3675,12 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
+      * We do not want to intercept any exceptions from the guest,
+      * until we actually start debugging with gdb.
+      */
++    if (whpx_is_legacy_os() && whpx_irqchip_in_kernel() && ms->smp.max_cpus > 1) {
++        WHV_EXTENDED_VM_EXITS exits = {};
++        hr = whp_dispatch.WHvGetCapability(WHvCapabilityCodeExtendedVmExits,
++                                           &exits, sizeof(exits), &whpx_cap_size);
++        whpx_forward_startup_ipis = SUCCEEDED(hr) && exits.X64ApicInitSipiExitTrap;
++    }
+     whpx->exception_exit_bitmap = -1;
+     hr = whpx_set_exception_exit_bitmap(0);
+ 
+diff --git a/util/coroutine-windows.c b/util/coroutine-windows.c
+index 7db2e8f8..57f59ae3 100644
+--- a/util/coroutine-windows.c
++++ b/util/coroutine-windows.c
+@@ -26,6 +26,8 @@
+ #include "qemu/coroutine_int.h"
+ #include "qemu/coroutine-tls.h"
+ 
++#define COROUTINE_INITIAL_COMMIT_SIZE (64 * 1024)
++
+ typedef struct
+ {
+     Coroutine base;
+@@ -72,10 +74,25 @@ static void CALLBACK coroutine_trampoline(void *co_)
+ Coroutine *qemu_coroutine_new(void)
+ {
+     const size_t stack_size = COROUTINE_STACK_SIZE;
++    const size_t commit_size = MIN(COROUTINE_INITIAL_COMMIT_SIZE, stack_size);
+     CoroutineWin32 *co;
+ 
+     co = g_malloc0(sizeof(*co));
+-    co->fiber = CreateFiber(stack_size, coroutine_trampoline, &co->base);
++    /*
++     * CreateFiber(stack_size, ...) commits the full 1 MiB stack up front,
++     * which can exhaust Windows commit charge during burst disk I/O + GPU
++     * workloads and return NULL (later crashing inside SwitchToFiber(NULL)
++     * reading 0x10). Reserve stack_size while committing only 64 KiB upfront.
++     */
++    co->fiber = CreateFiberEx(commit_size, stack_size, 0,
++                              coroutine_trampoline, &co->base);
++    if (!co->fiber) {
++        fprintf(stderr,
++                "qemu_coroutine_new: CreateFiberEx(commit=%zu, reserve=%zu) failed: "
++                "GetLastError()=%lu\n",
++                commit_size, stack_size, (unsigned long)GetLastError());
++        abort();
++    }
+     return &co->base;
+ }
+ 
+@@ -96,7 +113,18 @@ Coroutine *qemu_coroutine_self(void)
+ 
+         current = &leader->base;
+         set_current(current);
+-        leader->fiber = ConvertThreadToFiber(NULL);
++        if (IsThreadAFiber()) {
++            leader->fiber = GetCurrentFiber();
++        } else {
++            leader->fiber = ConvertThreadToFiber(NULL);
++        }
++        if (!leader->fiber) {
++            fprintf(stderr,
++                    "qemu_coroutine_self: ConvertThreadToFiber failed: "
++                    "GetLastError()=%lu\n",
++                    (unsigned long)GetLastError());
++            abort();
++        }
+     }
+     return current;
+ }
+-- 
+2.55.0.windows.5
+
+
